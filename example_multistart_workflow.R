@@ -249,10 +249,10 @@ main <- function() {
     do_optim = TRUE,
     stage_devs = TRUE,
     stage_devs_blocks = "ln_F_devs,ln_InitDevs,ln_RecDevs",
-    stage_max_iter = 400,
-    stage_max_eval = 800,
-    max_iter = 2500,
-    max_eval = 5000,
+    stage_max_iter = 10000,
+    stage_max_eval = 20000,
+    max_iter = 10000,
+    max_eval = 20000,
     rel_tol = 1e-12
   )
 

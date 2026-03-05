@@ -185,8 +185,8 @@ new_map_playground <- function(
       fix_ln_M = TRUE,
       fixed_ln_M = log(0.28),
       do_optim = TRUE,
-      max_iter = 1500,
-      max_eval = 3000,
+      max_iter = 10000,
+      max_eval = 20000,
       rel_tol = 1e-12,
       map_report = TRUE
     )) {
@@ -327,3 +327,13 @@ if (sys.nframe() == 0) {
     "\n"
   )
 }
+
+source('map_playground.R')
+pg <- new_map_playground()
+run_trial(pg, 'baseline')
+show_history(pg) 
+names(pg)
+names(pg$base_args)
+(pg$root_outdir)
+(pg$base_args)
+str(pg)

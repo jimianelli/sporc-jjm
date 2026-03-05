@@ -99,6 +99,8 @@ cat("Diagnostics run directory:", run_dir, "\n")
 survey_label_style <- "descriptive"
 survey_keep_original <- c(1L, 2L, 4L, 5L)
 survey_keep_original <- survey_keep_original[survey_keep_original <= d$n_srv_fleets]
+fish_index_drop_original <- c(1L)
+fish_index_keep_original <- setdiff(seq_len(d$n_fish_fleets), fish_index_drop_original)
 
 survey_name_by_original <- c(
   "1" = "Acoustics Chile-CS",
@@ -136,6 +138,21 @@ filter_and_label_survey_df <- function(df, fleet_col = "fleet") {
   }
   out <- df[keep, , drop = FALSE]
   out[[fleet_col]] <- lbl[keep]
+  out
+}
+
+filter_fish_index_df <- function(df, fleet_col = "fleet") {
+  if (is.null(df) || nrow(df) == 0 || !(fleet_col %in% names(df))) {
+    return(df)
+  }
+  idx <- suppressWarnings(as.integer(sub("^.*?([0-9]+)$", "\\1", as.character(df[[fleet_col]]))))
+  keep <- !is.na(idx) & idx %in% fish_index_keep_original
+  if (!any(keep)) {
+    return(df[0, , drop = FALSE])
+  }
+  out <- df[keep, , drop = FALSE]
+  out[[fleet_col]] <- factor(as.character(out[[fleet_col]]),
+                             levels = paste0("Fish_", fish_index_keep_original))
   out
 }
 
@@ -225,23 +242,35 @@ index_table_df <- function(obs_array, se_array, use_array, years_vec, prefix) {
   out[out$used > 0 | out$index_value != 0, , drop = FALSE]
 }
 
-index_fit_df <- function(obs_array, pred_array, use_array, years_vec, prefix) {
+index_fit_df <- function(obs_array, pred_array, use_array, years_vec, prefix, se_array = NULL) {
   nf <- dim(obs_array)[3]
   out <- lapply(seq_len(nf), function(f) {
     obs_mat <- slice_region_year(obs_array, f)
     pred_mat <- slice_region_year(pred_array, f)
     use_mat <- slice_region_year(use_array, f)
+    se_mat <- if (is.null(se_array)) {
+      matrix(NA_real_, nrow = nrow(obs_mat), ncol = ncol(obs_mat))
+    } else {
+      slice_region_year(se_array, f)
+    }
+    obs_sum <- colSums(obs_mat, na.rm = TRUE)
+    pred_sum <- colSums(pred_mat, na.rm = TRUE)
+    obs_se <- sqrt(colSums(se_mat^2, na.rm = TRUE))
+    obs_sum[colSums(!is.na(obs_mat)) == 0] <- NA_real_
+    pred_sum[colSums(!is.na(pred_mat)) == 0] <- NA_real_
+    obs_se[colSums(!is.na(se_mat)) == 0] <- NA_real_
     data.frame(
       year = years_vec,
       fleet = paste0(prefix, f),
-      observed = colSums(obs_mat, na.rm = TRUE),
-      fitted = colSums(pred_mat, na.rm = TRUE),
+      observed = obs_sum,
+      observed_se = obs_se,
+      fitted = pred_sum,
       used = as.integer(colSums(use_mat, na.rm = TRUE) > 0),
       stringsAsFactors = FALSE
     )
   })
   out <- do.call(rbind, out)
-  out[out$used > 0 | out$observed != 0 | out$fitted != 0, , drop = FALSE]
+  out[out$used > 0 | !is.na(out$observed) | !is.na(out$fitted), , drop = FALSE]
 }
 
 read_multistart_summary <- function(path) {
@@ -608,7 +637,8 @@ if (is.null(rep) || !("PredFishIdx" %in% names(rep))) {
     ylim(-1, 1) +
     theme_void()
 } else {
-  fish_fit <- index_fit_df(d$ObsFishIdx, rep$PredFishIdx, d$UseFishIdx, years, "Fish_")
+  fish_fit <- index_fit_df(d$ObsFishIdx, rep$PredFishIdx, d$UseFishIdx, years, "Fish_", se_array = d$ObsFishIdx_SE)
+  fish_fit <- filter_fish_index_df(fish_fit, fleet_col = "fleet")
   if (nrow(fish_fit) == 0) {
     ggplot() +
       annotate("text", x = 0, y = 0, label = "No fish index observations available for model-fit plotting.") +
@@ -616,10 +646,15 @@ if (is.null(rep) || !("PredFishIdx" %in% names(rep))) {
       ylim(-1, 1) +
       theme_void()
   } else {
+    fish_obs <- fish_fit[!is.na(fish_fit$observed) & fish_fit$observed > 0, , drop = FALSE]
     ggplot(fish_fit, aes(x = year)) +
       geom_line(aes(y = fitted, color = "Fitted"), linewidth = 0.7) +
-      geom_point(aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
-      facet_wrap(~ fleet, scales = "free_y") +
+      geom_errorbar(data = fish_obs[is.finite(fish_obs$observed_se) & fish_obs$observed_se >= 0, , drop = FALSE],
+                    aes(ymin = pmax(observed - observed_se, 0), ymax = observed + observed_se),
+                    width = 0.25, linewidth = 0.35, color = "#d95f02", alpha = 0.75) +
+      geom_point(data = fish_obs,
+                 aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
+      facet_wrap(~ fleet, scales = "free_y", ncol = 1) +
       scale_color_manual(values = c("Observed" = "#d95f02", "Fitted" = "#1b9e77")) +
       labs(
         title = "Fish Index: Observed vs Fitted",
@@ -640,7 +675,7 @@ if (is.null(rep) || !("PredSrvIdx" %in% names(rep))) {
     ylim(-1, 1) +
     theme_void()
 } else {
-  srv_fit <- index_fit_df(d$ObsSrvIdx, rep$PredSrvIdx, d$UseSrvIdx, years, "Srv_")
+  srv_fit <- index_fit_df(d$ObsSrvIdx, rep$PredSrvIdx, d$UseSrvIdx, years, "Srv_", se_array = d$ObsSrvIdx_SE)
   srv_fit <- filter_and_label_survey_df(srv_fit, fleet_col = "fleet")
   if (nrow(srv_fit) == 0) {
     ggplot() +
@@ -649,10 +684,15 @@ if (is.null(rep) || !("PredSrvIdx" %in% names(rep))) {
       ylim(-1, 1) +
       theme_void()
   } else {
+    srv_obs <- srv_fit[!is.na(srv_fit$observed) & srv_fit$observed > 0, , drop = FALSE]
     ggplot(srv_fit, aes(x = year)) +
       geom_line(aes(y = fitted, color = "Fitted"), linewidth = 0.7) +
-      geom_point(aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
-      facet_wrap(~ fleet, scales = "free_y") +
+      geom_errorbar(data = srv_obs[is.finite(srv_obs$observed_se) & srv_obs$observed_se >= 0, , drop = FALSE],
+                    aes(ymin = pmax(observed - observed_se, 0), ymax = observed + observed_se),
+                    width = 0.25, linewidth = 0.35, color = "#d95f02", alpha = 0.75) +
+      geom_point(data = srv_obs,
+                 aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
+      facet_wrap(~ fleet, scales = "free_y", ncol = 1) +
       scale_color_manual(values = c("Observed" = "#d95f02", "Fitted" = "#1b9e77")) +
       labs(
         title = "Survey Index: Observed vs Fitted",
@@ -1153,6 +1193,7 @@ These tables list index values, associated uncertainty, and usage flags by year 
 
 ```{r index_values_fish_table, tbl.cap="Fishery index values, standard errors, and usage flags by year and fleet."}
 fish_idx_tbl <- index_table_df(d$ObsFishIdx, d$ObsFishIdx_SE, d$UseFishIdx, years, "Fish_")
+fish_idx_tbl <- filter_fish_index_df(fish_idx_tbl, fleet_col = "fleet")
 if (nrow(fish_idx_tbl) == 0) {
   gt(data.frame(note = "No fish index values are marked for use or non-zero.", stringsAsFactors = FALSE)) |>
     tab_header(title = "Fish Index Values")
@@ -1329,5 +1370,55 @@ if (is.null(ms_df) || sum(ms_df$fit_ok, na.rm = TRUE) == 0) {
       shape = "Fallback used"
     ) +
     theme_minimal()
+}
+```
+
+## Parameter Estimates
+
+This section lists estimated fixed-effect parameters from the selected run. Standard errors are read from `sdreport.rds` when available; if no SD report is present, standard errors are shown as missing.
+
+```{r parameter_estimates_table, tbl.cap="Parameter estimates and standard errors for fixed effects from the selected run."}
+best_par_path <- file.path(run_dir, "best_par.rds")
+sdreport_path <- file.path(run_dir, "sdreport.rds")
+
+if (!file.exists(best_par_path)) {
+  gt(data.frame(note = paste0("Missing parameter file: ", best_par_path), stringsAsFactors = FALSE)) |>
+    tab_header(title = "Parameter Estimates")
+} else {
+  best_par_obj <- readRDS(best_par_path)
+  est_vec <- suppressWarnings(as.numeric(unlist(best_par_obj)))
+  par_names <- names(unlist(best_par_obj))
+  if (is.null(par_names) || length(par_names) != length(est_vec)) {
+    par_names <- rep("parameter", length(est_vec))
+  }
+
+  se_vec <- rep(NA_real_, length(est_vec))
+  se_note <- "Standard errors unavailable (sdreport.rds not found)."
+
+  if (file.exists(sdreport_path)) {
+    sd_obj <- tryCatch(readRDS(sdreport_path), error = function(e) NULL)
+    sd_fix <- tryCatch(summary(sd_obj, "fixed"), error = function(e) NULL)
+    if (!is.null(sd_fix) && is.matrix(sd_fix) && nrow(sd_fix) > 0) {
+      n_match <- min(length(est_vec), nrow(sd_fix))
+      se_vec[seq_len(n_match)] <- as.numeric(sd_fix[seq_len(n_match), "Std. Error"])
+      se_note <- paste0("Standard errors from ", sdreport_path, ".")
+    } else {
+      se_note <- paste0("sdreport.rds found but fixed-effect SE extraction failed: ", sdreport_path, ".")
+    }
+  }
+
+  par_tbl <- data.frame(
+    index = seq_along(est_vec),
+    parameter = par_names,
+    estimate = est_vec,
+    std_error = se_vec,
+    z_score = ifelse(is.finite(se_vec) & se_vec > 0, est_vec / se_vec, NA_real_),
+    stringsAsFactors = FALSE
+  )
+
+  gt(par_tbl) |>
+    fmt_number(columns = c("estimate", "std_error", "z_score"), decimals = 4) |>
+    tab_header(title = "Parameter Estimates and Standard Errors") |>
+    tab_source_note(source_note = se_note)
 }
 ```

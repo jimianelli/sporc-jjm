@@ -14,15 +14,17 @@ FIXED_SIGMA_C <- 0.05
 FIXED_LN_SIGMA_C <- log(FIXED_SIGMA_C)
 FIXED_SIGMA_F <- 2.0
 FIXED_LN_SIGMA_F <- log(FIXED_SIGMA_F)
+FIXED_STEEPNESS_H <- 0.8
+# SPoRC stores steepness as an unconstrained parameter mapped to [0.2, 1]:
+# h = 0.2 + 0.8 * plogis(steepness_h)
+FIXED_STEEPNESS_H_PAR <- qlogis((FIXED_STEEPNESS_H - 0.2) / 0.8)
+DEFAULT_EXCLUDE_SRV_IDX_BEFORE <- "2:1992"
 DEFAULT_SRV_TO_FISH_IDX_MAP <- "3:2,6:3,7:4"
 DEFAULT_SRV_Q_START <- c(
   2.03595,
   0.118099,
-  8.8694e-05,
   1.05181,
-  0.00434112,
-  0.000454919,
-  0.236377
+  0.00434112
 )
 
 parse_bool <- function(x) {
@@ -92,6 +94,10 @@ usage <- function() {
     "  --catch_scale=1                                   # fixed; non-1 values are rejected",
     "  --sigmaC is fixed at 0.05 in this workflow",
     "  --sigmaF is fixed at 2.0 in this workflow",
+    "  --drop_fish_idx_fleets=<csv>                      # zero fish index observations for listed fleets (e.g., 1,3)",
+    "  --drop_srv_idx_fleets=<csv>                       # zero survey index observations for listed fleets (e.g., 2)",
+    "  --exclude_fish_idx_before=<csv fleet:year>        # zero fish index obs before year threshold (e.g., 2:1992)",
+    "  --exclude_srv_idx_before=<csv fleet:year>         # default 2:1992 (Survey 2 kept from 1992 onward)",
     "  --fix_fdev_years=0",
     "  --do_optim=true",
     "  --fit_lengths=false",
@@ -113,25 +119,25 @@ usage <- function() {
     "  --init_ln_M=-0.7                                  # optional start only; ln_M is forced to log(0.28)",
     "  --fix_ln_M=true                                   # accepted for backward compatibility; always treated as true",
     "  --fixed_ln_M=<num>                                # accepted for backward compatibility; always treated as log(0.28)",
-    "  --init_steepness_h=0.0",
+    "  --init_steepness_h=0.0                            # accepted for backward compatibility; steepness is fixed at h=0.8",
     "  --init_ln_sigmaR=0.0",
     "  --init_ln_F_mean=-2.3",
     "  --init_ln_InitDevs=0.0",
     "  --init_ln_RecDevs=0.0",
     "  --init_ln_fish_q=0.0",
-    "  --init_ln_srv_q=<csv>                            # defaults to ln(c(2.03595,0.118099,8.8694e-05,1.05181,0.00434112,0.000454919,0.236377))",
+    "  --init_ln_srv_q=<csv>                            # defaults to ln(c(2.03595,0.118099,1.05181,0.00434112)); recycled to n_srv_fleets if needed",
     "  --init_ln_srv_q_consistent=false",
     "  --stage_devs=false",
     "  --stage_devs_blocks=ln_F_devs,ln_InitDevs,ln_RecDevs",
-    "  --stage_max_iter=300",
-    "  --stage_max_eval=600",
+    "  --stage_max_iter=10000",
+    "  --stage_max_eval=20000",
     "  --init_age_strc=0",
     "  --equil_init_age_strc=true",
     "  --init_devs_spec=est_shared_r                      # valid explicit: est_shared_r, fix",
     "",
     "Optimizer options:",
-    "  --max_iter=1000",
-    "  --max_eval=2000",
+    "  --max_iter=10000",
+    "  --max_eval=20000",
     "  --rel_tol=1e-12",
     "  --lower_ln_global_R0=<num>                       # optional lower bound",
     "  --upper_ln_global_R0=<num>                       # optional upper bound",
@@ -140,7 +146,11 @@ usage <- function() {
     "  --newton_loops=0",
     "",
     "Diagnostics options:",
-    "  --run_sdreport=false"
+    "  --run_sdreport=true",
+    "  --map_estimate_only_blocks=<csv>                  # estimate only these input$par blocks; fix all others",
+    "  --map_fix_blocks=<csv>                            # additional input$par blocks to fully fix",
+    "  --map_fix_blocks_regex=<csv>                      # regex patterns over block names to fully fix",
+    "  --map_report=true                                 # write map summary tables to output dir"
   )
   cat(paste(txt, collapse = "\n"), "\n")
 }
@@ -177,7 +187,6 @@ apply_initial_parameter_settings <- function(input, cfg) {
   override_fields <- list(
     ln_global_R0 = cfg$init_ln_global_R0,
     ln_M = cfg$init_ln_M,
-    steepness_h = cfg$init_steepness_h,
     ln_sigmaR = cfg$init_ln_sigmaR,
     ln_F_mean = cfg$init_ln_F_mean,
     ln_InitDevs = cfg$init_ln_InitDevs,
@@ -243,6 +252,128 @@ apply_initial_parameter_settings <- function(input, cfg) {
 parse_csv_tokens <- function(x) {
   bits <- strsplit(as.character(x), ",", fixed = TRUE)[[1]]
   trimws(bits[nzchar(trimws(bits))])
+}
+
+parse_index_fleet_ids <- function(spec, n_fleets, label) {
+  toks <- parse_csv_tokens(spec)
+  if (length(toks) == 0) {
+    return(integer(0))
+  }
+  ids <- suppressWarnings(as.integer(toks))
+  if (any(!is.finite(ids))) {
+    stop(label, " contains non-integer fleet id(s): ", paste(toks[!is.finite(ids)], collapse = ", "))
+  }
+  if (any(ids < 1 | ids > n_fleets)) {
+    bad <- unique(ids[ids < 1 | ids > n_fleets])
+    stop(label, " fleet id(s) out of bounds 1:", n_fleets, " -> ", paste(bad, collapse = ", "))
+  }
+  unique(ids)
+}
+
+parse_index_before_rules <- function(spec, n_fleets, label) {
+  toks <- parse_csv_tokens(spec)
+  if (length(toks) == 0) {
+    return(data.frame(fleet = integer(0), year = integer(0), stringsAsFactors = FALSE))
+  }
+  rows <- lapply(toks, function(tk) {
+    bits <- strsplit(tk, ":", fixed = TRUE)[[1]]
+    if (length(bits) != 2) {
+      stop(label, " token '", tk, "' is invalid; expected fleet:year.")
+    }
+    fleet <- suppressWarnings(as.integer(trimws(bits[1])))
+    year <- suppressWarnings(as.integer(trimws(bits[2])))
+    if (!is.finite(fleet) || !is.finite(year)) {
+      stop(label, " token '", tk, "' has non-integer fleet/year.")
+    }
+    if (fleet < 1 || fleet > n_fleets) {
+      stop(label, " token '", tk, "' fleet out of bounds 1:", n_fleets, ".")
+    }
+    data.frame(fleet = fleet, year = year, stringsAsFactors = FALSE)
+  })
+  out <- do.call(rbind, rows)
+  out[!duplicated(out), , drop = FALSE]
+}
+
+apply_index_exclusions <- function(d, cfg) {
+  apply_one <- function(
+      kind_label,
+      use_name,
+      obs_name,
+      se_name,
+      n_fleets,
+      drop_spec,
+      before_spec) {
+    if (n_fleets <= 0) {
+      return(invisible(NULL))
+    }
+    drop_ids <- parse_index_fleet_ids(drop_spec, n_fleets, paste0("drop_", kind_label, "_idx_fleets"))
+    before_rules <- parse_index_before_rules(before_spec, n_fleets, paste0("exclude_", kind_label, "_idx_before"))
+
+    use_arr <- d[[use_name]]
+    obs_arr <- d[[obs_name]]
+    se_arr <- d[[se_name]]
+
+    for (f in drop_ids) {
+      n_used <- sum(use_arr[, , f] > 0, na.rm = TRUE)
+      use_arr[, , f] <- 0
+      obs_arr[, , f] <- 0
+      se_arr[, , f] <- 0
+      cat(
+        "Excluded ", kind_label, " index fleet ", f,
+        " entirely (removed ", n_used, " used cell(s)).\n",
+        sep = ""
+      )
+    }
+
+    if (nrow(before_rules) > 0) {
+      for (i in seq_len(nrow(before_rules))) {
+        f <- before_rules$fleet[i]
+        y_cut <- before_rules$year[i]
+        y_idx <- which(d$years < y_cut)
+        if (length(y_idx) == 0) {
+          warning(
+            "No years in model domain are < ", y_cut,
+            " for ", kind_label, " fleet ", f, "."
+          )
+          next
+        }
+        n_used <- sum(use_arr[, y_idx, f] > 0, na.rm = TRUE)
+        use_arr[, y_idx, f] <- 0
+        obs_arr[, y_idx, f] <- 0
+        se_arr[, y_idx, f] <- 0
+        cat(
+          "Excluded ", kind_label, " index fleet ", f,
+          " for years <", y_cut, " (removed ", n_used, " used cell(s)).\n",
+          sep = ""
+        )
+      }
+    }
+
+    d[[use_name]] <<- use_arr
+    d[[obs_name]] <<- obs_arr
+    d[[se_name]] <<- se_arr
+    invisible(NULL)
+  }
+
+  apply_one(
+    kind_label = "fish",
+    use_name = "UseFishIdx",
+    obs_name = "ObsFishIdx",
+    se_name = "ObsFishIdx_SE",
+    n_fleets = d$n_fish_fleets,
+    drop_spec = cfg$drop_fish_idx_fleets,
+    before_spec = cfg$exclude_fish_idx_before
+  )
+  apply_one(
+    kind_label = "survey",
+    use_name = "UseSrvIdx",
+    obs_name = "ObsSrvIdx",
+    se_name = "ObsSrvIdx_SE",
+    n_fleets = d$n_srv_fleets,
+    drop_spec = cfg$drop_srv_idx_fleets,
+    before_spec = cfg$exclude_srv_idx_before
+  )
+  d
 }
 
 expand_to_fleets <- function(spec, n_fleets, label, default = NULL) {
@@ -530,6 +661,137 @@ sanitize_map_to_par <- function(input) {
   input
 }
 
+count_mapped_parameters <- function(map_field, par_field) {
+  n_total <- length(par_field)
+  if (n_total == 0L) {
+    return(list(n_total = 0L, n_free = 0L, n_fixed = 0L, n_estimated = 0L))
+  }
+  if (is.null(map_field)) {
+    return(list(
+      n_total = n_total,
+      n_free = n_total,
+      n_fixed = 0L,
+      n_estimated = n_total
+    ))
+  }
+  free_idx <- !is.na(map_field)
+  n_free <- sum(free_idx)
+  n_estimated <- if (n_free == 0L) {
+    0L
+  } else {
+    length(unique(as.character(map_field[free_idx])))
+  }
+  list(
+    n_total = n_total,
+    n_free = n_free,
+    n_fixed = n_total - n_free,
+    n_estimated = n_estimated
+  )
+}
+
+summarize_parameter_map <- function(input) {
+  shared <- intersect(names(input$par), names(input$map))
+  par_only <- setdiff(names(input$par), names(input$map))
+  map_only <- setdiff(names(input$map), names(input$par))
+  all_blocks <- c(shared, par_only, map_only)
+  if (length(all_blocks) == 0) {
+    return(data.frame(
+      block = character(0),
+      n_total = integer(0),
+      n_free = integer(0),
+      n_fixed = integer(0),
+      n_estimated = integer(0),
+      source = character(0),
+      stringsAsFactors = FALSE
+    ))
+  }
+
+  out <- lapply(all_blocks, function(nm) {
+    par_field <- input$par[[nm]]
+    map_field <- input$map[[nm]]
+    if (is.null(par_field)) {
+      data.frame(
+        block = nm,
+        n_total = NA_integer_,
+        n_free = NA_integer_,
+        n_fixed = NA_integer_,
+        n_estimated = NA_integer_,
+        source = "map_only",
+        stringsAsFactors = FALSE
+      )
+    } else {
+      cnt <- count_mapped_parameters(map_field, par_field)
+      data.frame(
+        block = nm,
+        n_total = cnt$n_total,
+        n_free = cnt$n_free,
+        n_fixed = cnt$n_fixed,
+        n_estimated = cnt$n_estimated,
+        source = if (nm %in% shared) "par+map" else "par_only",
+        stringsAsFactors = FALSE
+      )
+    }
+  })
+  do.call(rbind, out)
+}
+
+fix_map_blocks <- function(input, blocks) {
+  if (length(blocks) == 0) {
+    return(input)
+  }
+  blocks <- unique(blocks)
+  unknown <- setdiff(blocks, names(input$par))
+  if (length(unknown) > 0) {
+    warning("Requested map-fix blocks not found in input$par: ", paste(unknown, collapse = ", "))
+  }
+  for (nm in intersect(blocks, names(input$par))) {
+    input$map[[nm]] <- make_all_na_factor_like(input$par[[nm]])
+  }
+  input
+}
+
+blocks_matching_regex <- function(block_names, patterns) {
+  if (length(patterns) == 0) {
+    return(character(0))
+  }
+  matched <- character(0)
+  for (pat in patterns) {
+    hit <- grep(pat, block_names, value = TRUE)
+    if (length(hit) == 0) {
+      warning("No parameter blocks matched regex: ", pat)
+    }
+    matched <- c(matched, hit)
+  }
+  unique(matched)
+}
+
+apply_parameter_map_controls <- function(
+    input,
+    estimate_only_blocks = character(0),
+    fix_blocks = character(0),
+    fix_blocks_regex = character(0)) {
+  estimate_only_blocks <- unique(estimate_only_blocks)
+  fix_blocks <- unique(fix_blocks)
+  fix_blocks_regex <- unique(fix_blocks_regex)
+
+  if (length(estimate_only_blocks) > 0) {
+    unknown_keep <- setdiff(estimate_only_blocks, names(input$par))
+    if (length(unknown_keep) > 0) {
+      warning("Requested estimate-only blocks not found in input$par: ", paste(unknown_keep, collapse = ", "))
+    }
+    keep <- intersect(estimate_only_blocks, names(input$par))
+    blocks_to_fix <- setdiff(names(input$par), keep)
+    input <- fix_map_blocks(input, blocks_to_fix)
+  }
+
+  if (length(fix_blocks_regex) > 0) {
+    regex_hits <- blocks_matching_regex(names(input$par), fix_blocks_regex)
+    fix_blocks <- unique(c(fix_blocks, regex_hits))
+  }
+  input <- fix_map_blocks(input, fix_blocks)
+  input
+}
+
 fix_natural_mortality <- function(input, fixed_M = FIXED_NATURAL_M) {
   if (is.null(input$par$ln_M)) {
     warning("Requested fixed natural mortality but input$par$ln_M is missing.")
@@ -543,6 +805,29 @@ fix_natural_mortality <- function(input, fixed_M = FIXED_NATURAL_M) {
     format(fixed_M, scientific = FALSE),
     " (ln_M=",
     paste(format(as.numeric(input$par$ln_M), scientific = TRUE), collapse = ","),
+    ")",
+    "\n",
+    sep = ""
+  )
+  input
+}
+
+fix_steepness <- function(input, fixed_h = FIXED_STEEPNESS_H) {
+  if (is.null(input$par$steepness_h)) {
+    warning("Requested fixed steepness but input$par$steepness_h is missing.")
+    return(input)
+  }
+  if (!is.finite(fixed_h) || fixed_h <= 0.2 || fixed_h >= 1.0) {
+    stop("fixed_h must be finite and strictly between 0.2 and 1.0.")
+  }
+  fixed_par <- qlogis((fixed_h - 0.2) / 0.8)
+  input$par <- set_par_field(input$par, "steepness_h", fixed_par)
+  input$map$steepness_h <- make_all_na_factor_like(input$par$steepness_h)
+  cat(
+    "Fixed steepness at h=",
+    format(fixed_h, scientific = FALSE),
+    " (steepness_h=",
+    paste(format(as.numeric(input$par$steepness_h), scientific = TRUE), collapse = ","),
     ")",
     "\n",
     sep = ""
@@ -763,7 +1048,7 @@ make_input_list <- function(
     sigmaR_spec = "est_shared",
     InitDevs_spec = init_devs_spec,
     RecDevs_spec = "est_shared_r",
-    h_spec = "est_shared_r",
+    h_spec = "fix",
     t_spawn = 0
   )
 
@@ -830,6 +1115,10 @@ main <- function() {
     fish_fixed_sel_pars_spec = arg_get(args, "fish_fixed_sel_pars_spec", "auto"),
     fishsel_pe_pars_spec = arg_get(args, "fishsel_pe_pars_spec", "auto"),
     fish_sel_devs_spec = arg_get(args, "fish_sel_devs_spec", "auto"),
+    drop_fish_idx_fleets = arg_get(args, "drop_fish_idx_fleets", ""),
+    drop_srv_idx_fleets = arg_get(args, "drop_srv_idx_fleets", ""),
+    exclude_fish_idx_before = arg_get(args, "exclude_fish_idx_before", ""),
+    exclude_srv_idx_before = arg_get(args, "exclude_srv_idx_before", DEFAULT_EXCLUDE_SRV_IDX_BEFORE),
     catch_scale = as.numeric(arg_get(args, "catch_scale", 1)),
     fix_fdev_years = as.integer(arg_get(args, "fix_fdev_years", 0)),
     do_optim = parse_bool(arg_get(args, "do_optim", TRUE)),
@@ -853,20 +1142,24 @@ main <- function() {
     init_ln_srv_q_consistent = parse_bool(arg_get(args, "init_ln_srv_q_consistent", FALSE)),
     stage_devs = parse_bool(arg_get(args, "stage_devs", FALSE)),
     stage_devs_blocks = arg_get(args, "stage_devs_blocks", "ln_F_devs,ln_InitDevs,ln_RecDevs"),
-    stage_max_iter = as.integer(arg_get(args, "stage_max_iter", 300)),
-    stage_max_eval = as.integer(arg_get(args, "stage_max_eval", 600)),
+    stage_max_iter = as.integer(arg_get(args, "stage_max_iter", 10000)),
+    stage_max_eval = as.integer(arg_get(args, "stage_max_eval", 20000)),
     init_age_strc = as.integer(arg_get(args, "init_age_strc", 0)),
     equil_init_age_strc = parse_bool(arg_get(args, "equil_init_age_strc", TRUE)),
     init_devs_spec = arg_get(args, "init_devs_spec", "est_shared_r"),
-    max_iter = as.integer(arg_get(args, "max_iter", 1000)),
-    max_eval = as.integer(arg_get(args, "max_eval", 2000)),
+    max_iter = as.integer(arg_get(args, "max_iter", 10000)),
+    max_eval = as.integer(arg_get(args, "max_eval", 20000)),
     rel_tol = as.numeric(arg_get(args, "rel_tol", 1e-12)),
     lower_ln_global_R0 = parse_optional_num(arg_get(args, "lower_ln_global_R0", ""), default = -Inf, label = "lower_ln_global_R0"),
     upper_ln_global_R0 = parse_optional_num(arg_get(args, "upper_ln_global_R0", ""), default = Inf, label = "upper_ln_global_R0"),
     lower_ln_F_devs = parse_optional_num(arg_get(args, "lower_ln_F_devs", ""), default = -Inf, label = "lower_ln_F_devs"),
     upper_ln_F_devs = parse_optional_num(arg_get(args, "upper_ln_F_devs", ""), default = Inf, label = "upper_ln_F_devs"),
     newton_loops = as.integer(arg_get(args, "newton_loops", 0)),
-    run_sdreport = parse_bool(arg_get(args, "run_sdreport", FALSE))
+    run_sdreport = parse_bool(arg_get(args, "run_sdreport", FALSE)),
+    map_estimate_only_blocks = arg_get(args, "map_estimate_only_blocks", ""),
+    map_fix_blocks = arg_get(args, "map_fix_blocks", ""),
+    map_fix_blocks_regex = arg_get(args, "map_fix_blocks_regex", ""),
+    map_report = parse_bool(arg_get(args, "map_report", TRUE))
   )
 
   dir.create(cfg$outdir, recursive = TRUE, showWarnings = FALSE)
@@ -884,6 +1177,17 @@ main <- function() {
       "."
     )
   }
+  requested_init_steepness_h <- trimws(as.character(arg_get(args, "init_steepness_h", "")))
+  if (nzchar(requested_init_steepness_h)) {
+    warning(
+      "--init_steepness_h=", requested_init_steepness_h,
+      " ignored: steepness is always fixed at h=",
+      format(FIXED_STEEPNESS_H, scientific = FALSE),
+      " (steepness_h=",
+      format(FIXED_STEEPNESS_H_PAR, scientific = TRUE),
+      ")."
+    )
+  }
 
   writeLines(capture.output(str(cfg)), file.path(cfg$outdir, "config.txt"))
   saveRDS(cfg, file.path(cfg$outdir, "config.rds"))
@@ -894,6 +1198,7 @@ main <- function() {
     treat_fleets_as_regions = cfg$treat_fleets_as_regions,
     srv_to_fish_idx_map = cfg$srv_to_fish_idx_map
   )
+  d <- apply_index_exclusions(d, cfg)
 
   if (!is.finite(cfg$catch_scale) || cfg$catch_scale <= 0) {
     stop("--catch_scale must be a positive finite number.")
@@ -980,8 +1285,22 @@ main <- function() {
   )
   input <- apply_initial_parameter_settings(input, cfg)
   input <- fix_natural_mortality(input, fixed_M = cfg$fixed_M)
+  input <- fix_steepness(input, fixed_h = FIXED_STEEPNESS_H)
   input <- fix_initial_fdevs(input, n_years = cfg$fix_fdev_years)
   input <- sanitize_map_to_par(input)
+  input <- apply_parameter_map_controls(
+    input,
+    estimate_only_blocks = parse_csv_tokens(cfg$map_estimate_only_blocks),
+    fix_blocks = parse_csv_tokens(cfg$map_fix_blocks),
+    fix_blocks_regex = parse_csv_tokens(cfg$map_fix_blocks_regex)
+  )
+  map_summary <- summarize_parameter_map(input)
+  if (cfg$map_report) {
+    cat("Parameter map summary (first 20 blocks):\n")
+    print(utils::head(map_summary, 20))
+    utils::write.csv(map_summary, file.path(cfg$outdir, "parameter_map_summary.csv"), row.names = FALSE)
+    saveRDS(map_summary, file.path(cfg$outdir, "parameter_map_summary.rds"))
+  }
 
   stage_info <- NULL
   if (cfg$stage_devs && cfg$do_optim) {
