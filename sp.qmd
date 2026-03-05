@@ -1,0 +1,163 @@
+# SPoRC Implementation Guide for SPRFMO Jack mackerel data
+
+## Step 1: Convert Your Data
+
+```r
+# Save your JJM data to a text file (e.g., "jackmack.txt")
+# Then convert to SPoRC format
+jackmac_data <- convert_jjm_to_sporc("jackmac_data.txt")
+
+# Validate the conversion
+validate_sporc_data(jackmac_data)
+```
+
+## Step 2: Examine Your Data Structure
+
+Your dataset has these key characteristics:
+- **4 Spatial Regions** (treating fleets as regions):
+  1. N_Chile (Northern Chile)
+  2. SC_Chile_PS (South-Central Chile Purse Seine)
+  3. FarNorth (Far North region)
+  4. Offshore_Trawl (Offshore areas)
+
+- **Data Coverage**:
+  - Catch data: All fleets, 1970-2024
+  - Age composition: Fleets 1,2,4 (Fleet 3 has no age data)
+  - Length composition: Fleet 3 only
+  - Weight-at-age: All years/ages
+
+## Step 3: Set Up SPoRC Model Structure
+
+Based on your data, you'll need to configure:
+
+### A. Spatial Structure
+```r
+# Your regions are geographically distinct Chilean fishing areas
+spatial_structure <- list(
+  n_regions = 4,
+  region_names = c("N_Chile", "SC_Chile_PS", "FarNorth", "Offshore_Trawl"),
+  # Initially, assume no movement between regions
+  movement_matrix = diag(4)  # No movement for now
+)
+```
+
+### B. Fleet-Specific Selectivity
+```r
+# Each region has distinct selectivity patterns
+selectivity_config <- list(
+  # Logistic selectivity for each fleet/region
+  sel_type = rep("logistic", 4),
+  # Different selectivity parameters per region
+  estimate_sel_pars = TRUE
+)
+```
+
+### C. Observation Model
+```r
+obs_model <- list(
+  # Multinomial for age compositions (where available)
+  age_comp_likelihood = "multinomial",
+  # Multinomial for length compositions
+  length_comp_likelihood = "multinomial", 
+  # Lognormal for catch data
+  catch_likelihood = "lognormal"
+)
+```
+
+## Step 4: Handle Missing Data
+
+Your data has some gaps that need addressing:
+
+```r
+# Fleet 3 (FarNorth) has no age composition data
+# This is handled in the conversion - age_comp_data[[3]] will be empty
+
+# Weight-at-age data appears to change over time
+# This suggests growth changes - good for the model
+
+# Some catch values are very small (near 1) - might be placeholders
+# Consider setting minimum catch thresholds
+```
+
+## Step 5: Initial Parameter Setup
+
+```r
+# Set up initial parameter values
+initial_params <- list(
+  # Population parameters - jack mackerel specific
+  log_R0 = log(10000),   # Higher R0 for jack mackerel (adjust based on catch scale)
+  h = 0.75,              # Steepness (jack mackerel relatively resilient)
+  log_sigma_R = log(0.8), # Higher recruitment variability for pelagic species
+  
+  # Natural mortality (age-specific for jack mackerel)
+  M = c(0.4, 0.3, 0.25, 0.23, 0.22, 0.21, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2),
+  
+  # Selectivity parameters
+  sel_50 = c(2.5, 2.0, 3.0, 3.5),    # Age at 50% selectivity by region
+  sel_slope = c(1.2, 1.0, 1.5, 0.8), # Selectivity slope by region
+  
+  # Catchability - different by gear type
+  log_q = c(log(0.005), log(0.01), log(0.008), log(0.003)), # Lower q for trawl
+  
+  # Growth parameters (von Bertalanffy)
+  Linf = 42,   # Asymptotic length (cm)
+  K = 0.25,    # Growth coefficient
+  t0 = -0.5,   # Theoretical age at length 0
+  
+  # Movement (if implemented later)
+  movement_pars = NULL
+)
+```
+
+## Jack Mackerel Specific Considerations
+
+### Biological Characteristics
+- **Highly migratory species**: Movement between regions likely important
+- **Pelagic schooling**: High catchability variation
+- **Recruitment variability**: Higher than demersal species
+- **Growth**: Relatively fast-growing with asymptotic length ~40-45cm
+- **Longevity**: Lives up to 12+ years (matches your age structure)
+
+### Fishery Characteristics
+- **Purse seine**: Targets schools, high catchability
+- **Trawl**: Different size selectivity, potentially dome-shaped
+- **Seasonal patterns**: Jack mackerel has strong seasonal migrations
+- **Fleet targeting**: Different fleets may target different life stages
+```
+
+## Step 6: Model Fitting Workflow
+
+```r
+# 1. Load required packages
+library(SPoRC)
+library(TMB)
+
+# 2. Convert and validate data
+jackmac_data <- convert_jjm_to_sporc("jackmac_data.txt")
+validate_sporc_data(jackmac_data)
+
+# 3. Set up model configuration
+model_config <- list(
+  data = jackmac_data,
+  spatial_structure = spatial_structure,
+  selectivity_config = selectivity_config,
+  obs_model = obs_model
+)
+
+# 4. Fit the model
+# (Syntax will depend on SPoRC's specific interface)
+fit <- fit_sporc_model(model_config, initial_params)
+
+# 5. Check convergence
+check_convergence(fit)
+
+# 6. Examine results
+summary(fit)
+plot_results(fit)
+```
+
+## Step 7: Model Diagnostics
+
+Key diagnostics to check:
+
+1. **Parameter Convergence**: All parameters should have |gradient

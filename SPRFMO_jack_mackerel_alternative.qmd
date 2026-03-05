@@ -1,0 +1,1333 @@
+---
+title: "Alternative model for SPRFMO Jack mackerel "
+format:
+  html:
+    toc: true
+    embed-resources: true
+    lightbox: true
+execute:
+  echo: false
+params:
+  run_dir: "output/jjm_estimation_tv"
+  multistart_dir: "output/multistart_demo"
+  require_tv_fish_sel: true
+---
+
+This document uses the SPoRC framework for model configuration and estimation workflows. Reference: [SPoRC package documentation](https://chengmatt.github.io/SPoRC/index.html).
+
+```{r setup_context}
+library(gt)
+library(ggplot2)
+
+multistart_dir <- params$multistart_dir
+multistart_all_csv <- file.path(multistart_dir, "all_runs_summary.csv")
+
+run_has_tv_fish_sel <- function(run_dir) {
+  cfg_path <- file.path(run_dir, "config.rds")
+  input_path <- file.path(run_dir, "model_input.rds")
+  if (!file.exists(cfg_path) || !file.exists(input_path)) return(FALSE)
+
+  cfg <- tryCatch(readRDS(cfg_path), error = function(e) NULL)
+  mi <- tryCatch(readRDS(input_path), error = function(e) NULL)
+  if (is.null(cfg) || is.null(mi) || is.null(mi$data) || is.null(mi$map)) return(FALSE)
+
+  tv_cfg <- ("fish_sel_time_varying" %in% names(cfg)) && isTRUE(cfg$fish_sel_time_varying)
+  tv_map <- !is.null(mi$data$cont_tv_fish_sel) && any(as.numeric(mi$data$cont_tv_fish_sel) > 0, na.rm = TRUE)
+  tv_free <- !is.null(mi$map$ln_fishsel_devs) && any(!is.na(mi$map$ln_fishsel_devs))
+
+  isTRUE(tv_cfg || tv_map || tv_free)
+}
+
+resolve_run_dir <- function(run_dir_param, multistart_csv, require_tv = FALSE) {
+  if (!identical(run_dir_param, "auto")) {
+    return(run_dir_param)
+  }
+  if (!file.exists(multistart_csv)) {
+    return(file.path("output", "jjm_estimation"))
+  }
+  ms <- tryCatch(read.csv(multistart_csv, stringsAsFactors = FALSE), error = function(e) NULL)
+  if (is.null(ms) || nrow(ms) == 0) {
+    return(file.path("output", "jjm_estimation"))
+  }
+  ok <- ms$status == 0 & is.finite(ms$final_obj)
+  if ("ssb_first_second_ratio" %in% names(ms)) {
+    ok <- ok & (is.na(ms$ssb_first_second_ratio) | abs(ms$ssb_first_second_ratio) <= 100)
+  }
+  if ("catch_first_pred_obs_ratio" %in% names(ms)) {
+    ok <- ok & (is.na(ms$catch_first_pred_obs_ratio) | abs(ms$catch_first_pred_obs_ratio) <= 100)
+  }
+  cand <- ms[ok, , drop = FALSE]
+  if (nrow(cand) == 0) {
+    cand <- ms[ms$status == 0 & is.finite(ms$final_obj), , drop = FALSE]
+  }
+  if (nrow(cand) == 0 || !("outdir" %in% names(cand))) {
+    return(file.path("output", "jjm_estimation"))
+  }
+  if (isTRUE(require_tv)) {
+    tv_ok <- vapply(cand$outdir, run_has_tv_fish_sel, logical(1))
+    cand_tv <- cand[tv_ok, , drop = FALSE]
+    if (nrow(cand_tv) > 0) {
+      cand <- cand_tv
+    }
+  }
+  ord <- order(cand$final_obj, cand$max_abs_grad)
+  cand$outdir[ord[1]]
+}
+
+run_dir <- resolve_run_dir(params$run_dir, multistart_all_csv, require_tv = params$require_tv_fish_sel)
+cfg_path <- file.path(run_dir, "config.rds")
+input_path <- file.path(run_dir, "model_input.rds")
+report_path <- file.path(run_dir, "report.rds")
+
+if (!file.exists(cfg_path)) {
+  stop("Missing config file: ", cfg_path)
+}
+if (!file.exists(input_path)) {
+  stop("Missing model input file: ", input_path)
+}
+
+cfg <- readRDS(cfg_path)
+mi <- readRDS(input_path)
+rep <- if (file.exists(report_path)) readRDS(report_path) else NULL
+d <- mi$data
+years <- d$years
+cat("Diagnostics run directory:", run_dir, "\n")
+
+# Survey display configuration:
+# Keep original survey slots 1,2,4,5 (drop 3,6,7) and relabel for display.
+# Set to "short" to use Srv_1..Srv_4 labels instead of descriptive names.
+survey_label_style <- "descriptive"
+survey_keep_original <- c(1L, 2L, 4L, 5L)
+survey_keep_original <- survey_keep_original[survey_keep_original <= d$n_srv_fleets]
+
+survey_name_by_original <- c(
+  "1" = "Acoustics Chile-CS",
+  "2" = "Acoustics Chile-N",
+  "4" = "Egg production",
+  "5" = "Acoustics Peru"
+)
+
+survey_display_levels <- if (identical(survey_label_style, "short")) {
+  paste0("Srv_", seq_along(survey_keep_original))
+} else {
+  unname(survey_name_by_original[as.character(survey_keep_original)])
+}
+if (anyNA(survey_display_levels)) {
+  survey_display_levels[is.na(survey_display_levels)] <- paste0("Srv_", seq_len(sum(is.na(survey_display_levels))))
+}
+
+survey_label_factor <- function(fleet_values) {
+  x <- as.character(fleet_values)
+  idx <- suppressWarnings(as.integer(sub("^.*?([0-9]+)$", "\\1", x)))
+  out <- rep(NA_character_, length(idx))
+  keep <- idx %in% survey_keep_original
+  out[keep] <- survey_display_levels[match(idx[keep], survey_keep_original)]
+  factor(out, levels = survey_display_levels)
+}
+
+filter_and_label_survey_df <- function(df, fleet_col = "fleet") {
+  if (is.null(df) || nrow(df) == 0 || !(fleet_col %in% names(df))) {
+    return(df)
+  }
+  lbl <- survey_label_factor(df[[fleet_col]])
+  keep <- !is.na(lbl)
+  if (!any(keep)) {
+    return(df[0, , drop = FALSE])
+  }
+  out <- df[keep, , drop = FALSE]
+  out[[fleet_col]] <- lbl[keep]
+  out
+}
+
+tv_cfg <- ("fish_sel_time_varying" %in% names(cfg)) && isTRUE(cfg$fish_sel_time_varying)
+tv_map <- !is.null(d$cont_tv_fish_sel) && any(as.numeric(d$cont_tv_fish_sel) > 0, na.rm = TRUE)
+tv_free <- !is.null(mi$map$ln_fishsel_devs) && any(!is.na(mi$map$ln_fishsel_devs))
+cat("TV fish selectivity flags: cfg=", tv_cfg, ", map=", tv_map, ", free_devs=", tv_free, "\n", sep = "")
+
+if (isTRUE(params$require_tv_fish_sel) && !(tv_cfg || tv_map || tv_free)) {
+  stop(
+    "Selected run does not have time-varying fishery selectivity enabled. ",
+    "Set params$run_dir to a TV-selectivity run or rerun estimation with ",
+    "--fish_sel_time_varying=true --fish_sel_tv_type=rw."
+  )
+}
+
+value_to_text <- function(x) {
+  if (is.null(x)) return("NULL")
+  if (length(x) == 1 && !is.list(x)) return(as.character(x))
+  cls <- class(x)[1]
+  if (!is.null(dim(x))) {
+    return(sprintf("<%s dim=%s>", cls, paste(dim(x), collapse = "x")))
+  }
+  sprintf("<%s length=%d>", cls, length(x))
+}
+
+coverage_info <- function(use_mat, years_vec) {
+  if (is.null(dim(use_mat))) {
+    use_mat <- matrix(use_mat, nrow = 1)
+  }
+  if (all(dim(use_mat) == 0)) {
+    return(list(years = 0L, first = NA_integer_, last = NA_integer_))
+  }
+  use_by_year <- colSums(use_mat, na.rm = TRUE) > 0
+  idx <- which(use_by_year)
+  list(
+    years = length(idx),
+    first = if (length(idx) > 0) years_vec[min(idx)] else NA_integer_,
+    last = if (length(idx) > 0) years_vec[max(idx)] else NA_integer_
+  )
+}
+
+slice_region_year <- function(arr3, fleet_index) {
+  nr <- dim(arr3)[1]
+  ny <- dim(arr3)[2]
+  vals <- as.vector(arr3[, , fleet_index, drop = FALSE])
+  matrix(vals, nrow = nr, ncol = ny)
+}
+
+mat_to_long <- function(mat, years_vec, prefix, type) {
+  if (is.null(dim(mat))) {
+    mat <- matrix(mat, nrow = length(years_vec), ncol = 1)
+  }
+  if (nrow(mat) != length(years_vec)) {
+    stop("Matrix row count does not match number of years.")
+  }
+  nf <- ncol(mat)
+  data.frame(
+    year = rep(years_vec, times = nf),
+    fleet = factor(paste0(prefix, rep(seq_len(nf), each = length(years_vec))),
+                   levels = paste0(prefix, seq_len(nf))),
+    used = as.integer(as.vector(mat > 0)),
+    data_type = type
+  )
+}
+
+index_table_df <- function(obs_array, se_array, use_array, years_vec, prefix) {
+  nf <- dim(obs_array)[3]
+  out <- lapply(seq_len(nf), function(f) {
+    obs_mat <- slice_region_year(obs_array, f)
+    se_mat <- slice_region_year(se_array, f)
+    use_mat <- slice_region_year(use_array, f)
+    idx_val <- colSums(obs_mat, na.rm = TRUE)
+    idx_se <- sqrt(colSums(se_mat^2, na.rm = TRUE))
+    data.frame(
+      year = years_vec,
+      fleet = paste0(prefix, f),
+      index_value = idx_val,
+      index_se = idx_se,
+      index_cv = ifelse(idx_val > 0, idx_se / idx_val, NA_real_),
+      used = as.integer(colSums(use_mat, na.rm = TRUE) > 0),
+      non_zero_regions = colSums(obs_mat != 0, na.rm = TRUE),
+      stringsAsFactors = FALSE
+    )
+  })
+  out <- do.call(rbind, out)
+  out[out$used > 0 | out$index_value != 0, , drop = FALSE]
+}
+
+index_fit_df <- function(obs_array, pred_array, use_array, years_vec, prefix) {
+  nf <- dim(obs_array)[3]
+  out <- lapply(seq_len(nf), function(f) {
+    obs_mat <- slice_region_year(obs_array, f)
+    pred_mat <- slice_region_year(pred_array, f)
+    use_mat <- slice_region_year(use_array, f)
+    data.frame(
+      year = years_vec,
+      fleet = paste0(prefix, f),
+      observed = colSums(obs_mat, na.rm = TRUE),
+      fitted = colSums(pred_mat, na.rm = TRUE),
+      used = as.integer(colSums(use_mat, na.rm = TRUE) > 0),
+      stringsAsFactors = FALSE
+    )
+  })
+  out <- do.call(rbind, out)
+  out[out$used > 0 | out$observed != 0 | out$fitted != 0, , drop = FALSE]
+}
+
+read_multistart_summary <- function(path) {
+  if (!file.exists(path)) {
+    return(NULL)
+  }
+  x <- tryCatch(read.csv(path, stringsAsFactors = FALSE), error = function(e) NULL)
+  if (is.null(x) || nrow(x) == 0) {
+    return(NULL)
+  }
+
+  if ("status" %in% names(x)) x$status <- as.integer(x$status)
+  if ("fallback_used" %in% names(x)) {
+    x$fallback_used <- tolower(as.character(x$fallback_used)) %in% c("true", "t", "1", "yes", "y")
+  }
+
+  num_cols <- c("start_obj", "final_obj", "max_abs_grad", "stage1_max_abs_grad", "top_grad_block_max")
+  for (nm in intersect(num_cols, names(x))) {
+    x[[nm]] <- suppressWarnings(as.numeric(x[[nm]]))
+  }
+
+  if (!("label" %in% names(x))) x$label <- paste0("run_", seq_len(nrow(x)))
+  x$run_type <- ifelse(grepl("^ic", x$label), "Initial", "Restart")
+  x$fit_ok <- x$status == 0 & is.finite(x$final_obj) & is.finite(x$max_abs_grad)
+  x
+}
+
+pick_year_slices <- function(year_vec, n_between = 2L) {
+  n <- length(year_vec)
+  if (n == 0) return(integer(0))
+  n_between <- max(0L, as.integer(n_between))
+  idx <- unique(round(seq(1, n, length.out = n_between + 2L)))
+  year_vec[idx]
+}
+
+make_naa_table <- function(rep_obj, years_vec, ages_vec, n_between = 2L) {
+  if (is.null(rep_obj) || !("NAA" %in% names(rep_obj)) || is.null(dim(rep_obj$NAA))) {
+    return(NULL)
+  }
+
+  arr <- rep_obj$NAA
+  dm <- dim(arr)
+  yr_age <- NULL
+
+  if (length(dm) == 4) {
+    # [region, year, age, sex] -> [year, age]
+    yr_age <- apply(arr, c(2, 3), sum, na.rm = TRUE)
+  } else if (length(dm) == 3) {
+    # [region, year, age] -> [year, age]
+    yr_age <- apply(arr, c(2, 3), sum, na.rm = TRUE)
+  } else if (length(dm) == 2) {
+    # assume [year, age]
+    yr_age <- arr
+  } else {
+    return(NULL)
+  }
+
+  if (is.null(dim(yr_age))) {
+    yr_age <- matrix(yr_age, ncol = length(ages_vec))
+  }
+  if (ncol(yr_age) != length(ages_vec)) {
+    ages_vec <- seq_len(ncol(yr_age))
+  }
+
+  year_axis <- years_vec
+  if (nrow(yr_age) == length(years_vec) + 1) {
+    year_axis <- c(years_vec, max(years_vec, na.rm = TRUE) + 1L)
+  } else if (nrow(yr_age) != length(years_vec)) {
+    year_axis <- seq_len(nrow(yr_age))
+  }
+
+  keep_years <- pick_year_slices(year_axis, n_between = n_between)
+  keep_idx <- match(keep_years, year_axis)
+
+  out <- data.frame(Age = ages_vec, check.names = FALSE)
+  for (i in seq_along(keep_idx)) {
+    out[[as.character(keep_years[i])]] <- yr_age[keep_idx[i], ]
+  }
+  out
+}
+
+make_natmort_table <- function(rep_obj, years_vec, ages_vec, n_between = 2L) {
+  if (is.null(rep_obj) || !("natmort" %in% names(rep_obj)) || is.null(dim(rep_obj$natmort))) {
+    return(NULL)
+  }
+
+  arr <- rep_obj$natmort
+  dm <- dim(arr)
+  yr_age <- NULL
+
+  if (length(dm) == 4) {
+    # [region, year, age, sex] -> [year, age]
+    yr_age <- apply(arr, c(2, 3), mean, na.rm = TRUE)
+  } else if (length(dm) == 3) {
+    # [region, year, age] -> [year, age]
+    yr_age <- apply(arr, c(2, 3), mean, na.rm = TRUE)
+  } else if (length(dm) == 2) {
+    # assume [year, age]
+    yr_age <- arr
+  } else {
+    return(NULL)
+  }
+
+  if (is.null(dim(yr_age))) {
+    yr_age <- matrix(yr_age, ncol = length(ages_vec))
+  }
+  if (ncol(yr_age) != length(ages_vec)) {
+    ages_vec <- seq_len(ncol(yr_age))
+  }
+
+  year_axis <- years_vec
+  if (nrow(yr_age) != length(years_vec)) {
+    year_axis <- seq_len(nrow(yr_age))
+  }
+
+  keep_years <- pick_year_slices(year_axis, n_between = n_between)
+  keep_idx <- match(keep_years, year_axis)
+
+  out <- data.frame(Age = ages_vec, check.names = FALSE)
+  for (i in seq_along(keep_idx)) {
+    out[[as.character(keep_years[i])]] <- yr_age[keep_idx[i], ]
+  }
+  out
+}
+
+make_selectivity_long <- function(sel_array, years_vec, ages_vec, prefix, year_index = NULL) {
+  if (is.null(sel_array) || is.null(dim(sel_array))) {
+    return(NULL)
+  }
+  dm <- dim(sel_array)
+  yaf <- NULL
+
+  if (length(dm) == 5) {
+    # [region, year, age, sex, fleet] -> [year, age, fleet]
+    yaf <- apply(sel_array, c(2, 3, 5), mean, na.rm = TRUE)
+  } else if (length(dm) == 4) {
+    # [region, year, age, fleet] -> [year, age, fleet]
+    yaf <- apply(sel_array, c(2, 3, 4), mean, na.rm = TRUE)
+  } else if (length(dm) == 3) {
+    # assume [year, age, fleet]
+    yaf <- sel_array
+  } else {
+    return(NULL)
+  }
+
+  if (length(dim(yaf)) == 2) {
+    yaf <- array(yaf, dim = c(dim(yaf)[1], dim(yaf)[2], 1))
+  }
+
+  n_year <- dim(yaf)[1]
+  n_age <- dim(yaf)[2]
+  n_fleet <- dim(yaf)[3]
+  age_axis <- if (n_age == length(ages_vec)) ages_vec else seq_len(n_age)
+  year_axis <- if (n_year == length(years_vec)) years_vec else seq_len(n_year)
+
+  if (is.null(year_index)) year_index <- n_year
+  year_index <- min(max(1L, as.integer(year_index)), n_year)
+
+  data.frame(
+    age = rep(age_axis, times = n_fleet),
+    fleet = factor(paste0(prefix, rep(seq_len(n_fleet), each = n_age)),
+                   levels = paste0(prefix, seq_len(n_fleet))),
+    selectivity = as.vector(yaf[year_index, , ]),
+    year = year_axis[year_index],
+    stringsAsFactors = FALSE
+  )
+}
+
+make_selectivity_time_long <- function(sel_array, years_vec, ages_vec, prefix) {
+  if (is.null(sel_array) || is.null(dim(sel_array))) {
+    return(NULL)
+  }
+  dm <- dim(sel_array)
+  yaf <- NULL
+
+  if (length(dm) == 5) {
+    # [region, year, age, sex, fleet] -> [year, age, fleet]
+    yaf <- apply(sel_array, c(2, 3, 5), mean, na.rm = TRUE)
+  } else if (length(dm) == 4) {
+    # [region, year, age, fleet] -> [year, age, fleet]
+    yaf <- apply(sel_array, c(2, 3, 4), mean, na.rm = TRUE)
+  } else if (length(dm) == 3) {
+    # assume [year, age, fleet]
+    yaf <- sel_array
+  } else {
+    return(NULL)
+  }
+
+  if (length(dim(yaf)) == 2) {
+    yaf <- array(yaf, dim = c(dim(yaf)[1], dim(yaf)[2], 1))
+  }
+
+  n_year <- dim(yaf)[1]
+  n_age <- dim(yaf)[2]
+  n_fleet <- dim(yaf)[3]
+  age_axis <- if (n_age == length(ages_vec)) ages_vec else seq_len(n_age)
+  year_axis <- if (n_year == length(years_vec)) years_vec else seq_len(n_year)
+
+  data.frame(
+    year = rep(year_axis, times = n_age * n_fleet),
+    age = rep(rep(age_axis, each = n_year), times = n_fleet),
+    fleet = factor(
+      rep(paste0(prefix, seq_len(n_fleet)), each = n_year * n_age),
+      levels = paste0(prefix, seq_len(n_fleet))
+    ),
+    selectivity = as.vector(yaf),
+    stringsAsFactors = FALSE
+  )
+}
+
+make_age1_abundance_df <- function(rep_obj, years_vec) {
+  if (is.null(rep_obj) || !("NAA" %in% names(rep_obj)) || is.null(dim(rep_obj$NAA))) {
+    return(NULL)
+  }
+
+  arr <- rep_obj$NAA
+  dm <- dim(arr)
+  ya <- NULL
+
+  if (length(dm) == 4) {
+    # [region, year, age, sex] -> [year, age]
+    ya <- apply(arr, c(2, 3), sum, na.rm = TRUE)
+  } else if (length(dm) == 3) {
+    # [region, year, age] -> [year, age]
+    ya <- apply(arr, c(2, 3), sum, na.rm = TRUE)
+  } else if (length(dm) == 2) {
+    # assume [year, age]
+    ya <- arr
+  } else {
+    return(NULL)
+  }
+
+  if (is.null(dim(ya))) {
+    return(NULL)
+  }
+
+  year_axis <- years_vec
+  if (nrow(ya) == length(years_vec) + 1) {
+    year_axis <- c(years_vec, max(years_vec, na.rm = TRUE) + 1L)
+  } else if (nrow(ya) != length(years_vec)) {
+    year_axis <- seq_len(nrow(ya))
+  }
+
+  data.frame(
+    year = year_axis,
+    age1_abundance = ya[, 1],
+    stringsAsFactors = FALSE
+  )
+}
+
+make_fbar_2_8_df <- function(rep_obj, years_vec, ages_vec, age_min = 2, age_max = 8) {
+  if (is.null(rep_obj) || !("FAA" %in% names(rep_obj)) || is.null(dim(rep_obj$FAA))) {
+    return(NULL)
+  }
+
+  arr <- rep_obj$FAA
+  dm <- dim(arr)
+  std <- NULL
+
+  if (length(dm) == 5) {
+    # [region, year, age, sex, fleet]
+    std <- arr
+  } else if (length(dm) == 4) {
+    # assume [region, year, age, fleet], add sex=1
+    std <- array(arr, dim = c(dm[1], dm[2], dm[3], 1, dm[4]))
+  } else if (length(dm) == 3) {
+    # assume [region, year, age], add sex=1 and fleet=1
+    std <- array(arr, dim = c(dm[1], dm[2], dm[3], 1, 1))
+  } else if (length(dm) == 2) {
+    # assume [year, age], add region=1, sex=1, fleet=1
+    std <- array(arr, dim = c(1, dm[1], dm[2], 1, 1))
+  } else {
+    return(NULL)
+  }
+
+  age_axis <- if (dim(std)[3] == length(ages_vec)) ages_vec else seq_len(dim(std)[3])
+  keep_age <- which(age_axis >= age_min & age_axis <= age_max)
+  if (length(keep_age) == 0) {
+    return(NULL)
+  }
+
+  # Sum F across fleets, then average over sex and ages 2-8.
+  f_total <- apply(std, c(1, 2, 3, 4), sum, na.rm = TRUE) # [region, year, age, sex]
+  f_region_year_age <- apply(f_total, c(1, 2, 3), mean, na.rm = TRUE)
+  if (is.null(dim(f_region_year_age))) {
+    return(NULL)
+  }
+  if (length(dim(f_region_year_age)) == 2) {
+    f_region_year_age <- array(
+      f_region_year_age,
+      dim = c(1, nrow(f_region_year_age), ncol(f_region_year_age))
+    )
+  }
+
+  f_region_year <- apply(f_region_year_age[, , keep_age, drop = FALSE], c(1, 2), mean, na.rm = TRUE)
+  if (is.null(dim(f_region_year))) {
+    f_region_year <- matrix(f_region_year, nrow = 1)
+  }
+
+  n_regions <- nrow(f_region_year)
+  n_year <- ncol(f_region_year)
+  year_axis <- if (n_year == length(years_vec)) years_vec else seq_len(n_year)
+
+  reg_df <- do.call(rbind, lapply(seq_len(n_regions), function(r) {
+    data.frame(
+      year = year_axis,
+      series = paste0("Region_", r),
+      fbar_2_8 = f_region_year[r, ],
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  total_df <- data.frame(
+    year = year_axis,
+    series = "Total",
+    fbar_2_8 = colMeans(f_region_year, na.rm = TRUE),
+    stringsAsFactors = FALSE
+  )
+
+  rbind(reg_df, total_df)
+}
+```
+
+# Code roadmap
+
+This section summarizes the execution flow in this document and the paired estimation workflow in `run_jjm_estimation.R`.
+
+## Report chunk execution order
+
+1. `setup_context`: load model files, resolve run directory, define helper functions, and create shared objects (`cfg`, `mi`, `rep`, `d`, `years`).
+2. `fit_fish_index_series` and `fit_survey_index_series`: observed vs fitted index diagnostics.
+3. `total_f_ages_2_8_timeseries`, `spawning_biomass_timeseries`, `beginning_year_naa_table`, `recruitment_age1_plot`: core state and dynamics outputs.
+4. `natural_mortality_parameter_table`, `natural_mortality_by_age_table`: mortality diagnostics.
+5. `fish_selectivity_by_fleet`, `fish_selectivity_time_heatmap`, `survey_selectivity_by_fleet`, `survey_selectivity_time_heatmap`: selectivity outputs.
+6. `catch_fit_by_fleet`: observed vs fitted catch diagnostics.
+7. `model_specs_*`, `data_coverage_*`, `body_weight_*`, `index_values_*`, `multistart_*`: model metadata and data-specification diagnostics.
+8. `input_plots_*`: raw input-coverage plots (kept at the end).
+
+## Estimation workflow roadmap (`run_jjm_estimation.R`)
+
+1. Data conversion: parse JJM data (`convert_jjm_to_sporc`) and build SPoRC input structures.
+2. Core fixed settings now used by this workflow:
+   - natural mortality fixed at `M = 0.28`
+   - catch observation error fixed at `sigmaC = 0.05`
+   - F process error fixed at `sigmaF = 2.0`
+3. Fishery selectivity defaults:
+   - fleet 1 and fleet 2 use `dbnrml`
+   - fleet 3 shares selectivity mapping with fleet 1 when comp data are absent
+4. Full optimization: run `nlminb`, save `fit_summary.rds`, `gradient_diagnostics.rds`, `report.rds`, and `best_par.rds`.
+
+# Model results
+
+This section presents fitted diagnostics and core state trajectories from the selected run. Figures compare observed and predicted data streams and summarize key estimated biological quantities through time.
+
+## Fits to Index Series
+
+These two figures compare observed versus fitted index values by fleet. The fish-index panel summarizes fishery-linked indices, and the survey-index panel summarizes retained survey series after filtering.
+
+```{r fit_fish_index_series, fig.cap="Fishery index fits: observed versus fitted values by fishery fleet and year."}
+if (is.null(rep) || !("PredFishIdx" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks PredFishIdx.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  fish_fit <- index_fit_df(d$ObsFishIdx, rep$PredFishIdx, d$UseFishIdx, years, "Fish_")
+  if (nrow(fish_fit) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "No fish index observations available for model-fit plotting.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    ggplot(fish_fit, aes(x = year)) +
+      geom_line(aes(y = fitted, color = "Fitted"), linewidth = 0.7) +
+      geom_point(aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
+      facet_wrap(~ fleet, scales = "free_y") +
+      scale_color_manual(values = c("Observed" = "#d95f02", "Fitted" = "#1b9e77")) +
+      labs(
+        title = "Fish Index: Observed vs Fitted",
+        x = "Year",
+        y = "Index",
+        color = NULL
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+```{r fit_survey_index_series, fig.cap="Survey index fits: observed versus fitted values for retained survey series and years used in the model."}
+if (is.null(rep) || !("PredSrvIdx" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks PredSrvIdx.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  srv_fit <- index_fit_df(d$ObsSrvIdx, rep$PredSrvIdx, d$UseSrvIdx, years, "Srv_")
+  srv_fit <- filter_and_label_survey_df(srv_fit, fleet_col = "fleet")
+  if (nrow(srv_fit) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "No survey index observations available for model-fit plotting.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    ggplot(srv_fit, aes(x = year)) +
+      geom_line(aes(y = fitted, color = "Fitted"), linewidth = 0.7) +
+      geom_point(aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
+      facet_wrap(~ fleet, scales = "free_y") +
+      scale_color_manual(values = c("Observed" = "#d95f02", "Fitted" = "#1b9e77")) +
+      labs(
+        title = "Survey Index: Observed vs Fitted",
+        x = "Year",
+        y = "Index",
+        color = NULL
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+## Spawning Biomass
+
+These figures show total fishing pressure and stock status over time. The first plot reports average total fishing mortality for ages 2-8, followed by spawning biomass trajectories by region and in total.
+
+```{r total_f_ages_2_8_timeseries, fig.cap="Average total fishing mortality (F) for ages 2 to 8 through time, by region and in total."}
+fbar_df <- make_fbar_2_8_df(rep, years, d$ages, age_min = 2, age_max = 8)
+
+if (is.null(fbar_df) || nrow(fbar_df) == 0) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks FAA for F(ages 2-8) plotting.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  n_regions_f <- sum(fbar_df$series != "Total")
+  ggplot(fbar_df, aes(x = year, y = fbar_2_8, color = series, linewidth = series)) +
+    geom_line(alpha = 0.9) +
+    scale_linewidth_manual(values = c(rep(0.6, n_regions_f), 1.1)) +
+    labs(
+      title = "Average Total Fishing Mortality (Ages 2-8) Through Time",
+      x = "Year",
+      y = "Average total F (ages 2-8)",
+      color = NULL,
+      linewidth = NULL
+    ) +
+    theme_minimal()
+}
+```
+
+```{r spawning_biomass_timeseries, fig.cap="Spawning stock biomass (SSB) trajectories by region and total."}
+if (is.null(rep) || !("SSB" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks SSB.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  ssb_mat <- rep$SSB
+  if (is.null(dim(ssb_mat))) {
+    ssb_mat <- matrix(ssb_mat, nrow = 1)
+  }
+  n_regions_ssb <- nrow(ssb_mat)
+
+  ssb_df <- data.frame(
+    year = rep(years, times = n_regions_ssb + 1),
+    series = c(
+      rep(paste0("Region_", rep(seq_len(n_regions_ssb), each = length(years))), times = 1),
+      rep("Total", length(years))
+    ),
+    ssb = c(as.vector(ssb_mat), colSums(ssb_mat, na.rm = TRUE)),
+    stringsAsFactors = FALSE
+  )
+
+  ggplot(ssb_df, aes(x = year, y = ssb, color = series, linewidth = series)) +
+    geom_line(alpha = 0.9) +
+    scale_linewidth_manual(values = c(rep(0.6, n_regions_ssb), 1.1)) +
+    labs(
+      title = "Spawning Biomass (SSB) Through Time",
+      x = "Year",
+      y = "SSB",
+      color = NULL,
+      linewidth = NULL
+    ) +
+    theme_minimal()
+}
+```
+
+## Beginning-Year Numbers-at-Age
+
+This table reports beginning-year numbers-at-age snapshots from the model report, aggregated across regions and sexes. It is used to check whether the initial and selected intermediate year age structures are plausible.
+
+```{r beginning_year_naa_table, tbl.cap="Beginning-year numbers-at-age snapshots from selected years, aggregated across regions and sexes."}
+naa_tbl <- make_naa_table(rep, years, d$ages, n_between = 2)
+
+if (is.null(naa_tbl)) {
+  gt(data.frame(note = "report.rds is missing or lacks NAA.", stringsAsFactors = FALSE)) |>
+    tab_header(title = "Beginning-Year Numbers-at-Age")
+} else {
+  gt(naa_tbl) |>
+    fmt_number(columns = -Age, decimals = 0, use_seps = TRUE) |>
+    tab_header(title = "Beginning-Year Numbers-at-Age") |>
+    tab_source_note(source_note = "Values are summed across regions and sexes.")
+}
+```
+
+## Recruitment (Age-1 Abundance)
+
+This figure shows the age-1 abundance time series as a recruitment proxy. The dashed horizontal line marks the long-term mean to highlight periods of above- and below-average recruitment.
+
+```{r recruitment_age1_plot, fig.cap="Recruitment proxy: age-1 abundance by year with dashed horizontal line for the mean."}
+rec_df <- make_age1_abundance_df(rep, years)
+
+if (is.null(rec_df) || nrow(rec_df) == 0) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks NAA for age-1 recruitment plot.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  rec_mean <- mean(rec_df$age1_abundance, na.rm = TRUE)
+  ggplot(rec_df, aes(x = year, y = age1_abundance)) +
+    geom_col(fill = "#2c7fb8", width = 0.8) +
+    geom_hline(yintercept = rec_mean, linetype = "dashed", color = "#d95f02", linewidth = 0.8) +
+    labs(
+      title = "Recruitment Proxy: Age-1 Abundance by Year",
+      x = "Year",
+      y = "Age-1 abundance"
+    ) +
+    theme_minimal()
+}
+```
+
+## Natural Mortality
+
+These tables document natural mortality assumptions and outputs. The first table reports estimated `ln_M`/`M` parameter values (if present in `best_par.rds`), and the second summarizes mortality-at-age across selected years.
+
+```{r natural_mortality_parameter_table, tbl.cap="Natural mortality parameter estimates (`ln_M`, `M`) and implied annual survival from `best_par.rds`."}
+best_par_path <- file.path(run_dir, "best_par.rds")
+lnm_tbl <- NULL
+
+if (file.exists(best_par_path)) {
+  bp <- tryCatch(unlist(readRDS(best_par_path), use.names = TRUE), error = function(e) NULL)
+  if (!is.null(bp)) {
+    idx_m <- grep("^ln_M", names(bp))
+    if (length(idx_m) > 0) {
+      lnm_vals <- as.numeric(bp[idx_m])
+      m_vals <- exp(lnm_vals)
+      lnm_tbl <- data.frame(
+        parameter = names(bp)[idx_m],
+        ln_M = lnm_vals,
+        M = m_vals,
+        annual_survival = exp(-m_vals),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+}
+
+if (is.null(lnm_tbl)) {
+  gt(data.frame(note = "best_par.rds is missing or does not include ln_M.", stringsAsFactors = FALSE)) |>
+    tab_header(title = "Estimated Natural Mortality Parameters")
+} else {
+  gt(lnm_tbl) |>
+    fmt_number(columns = c("ln_M", "M", "annual_survival"), decimals = 5) |>
+    tab_header(title = "Estimated Natural Mortality Parameters") |>
+    tab_source_note(source_note = "M is instantaneous natural mortality; annual survival is exp(-M).")
+}
+```
+
+```{r natural_mortality_by_age_table, tbl.cap="Natural mortality-at-age summaries for selected years, averaged across regions and sexes."}
+nat_tbl <- make_natmort_table(rep, years, d$ages, n_between = 2)
+
+if (is.null(nat_tbl)) {
+  gt(data.frame(note = "report.rds is missing or lacks natmort.", stringsAsFactors = FALSE)) |>
+    tab_header(title = "Natural Mortality-at-Age by Year")
+} else {
+  gt(nat_tbl) |>
+    fmt_number(columns = -Age, decimals = 5) |>
+    tab_header(title = "Natural Mortality-at-Age by Year") |>
+    tab_source_note(source_note = "Values are averaged across regions and sexes.")
+}
+```
+
+## Selectivity-at-Age by Fleet
+
+These plots show fleet-specific selectivity-at-age for a representative year from the output arrays. Separate panels are shown for fishery fleets and survey fleets.
+
+```{r fish_selectivity_by_fleet, fig.cap="Fishery selectivity-at-age by fleet for a representative output year."}
+if (is.null(rep) || !("fish_sel" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks fish_sel.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  fish_sel_df <- make_selectivity_long(rep$fish_sel, years, d$ages, "Fish_")
+  if (is.null(fish_sel_df) || nrow(fish_sel_df) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "Could not derive fish selectivity-at-age table.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    yr <- unique(fish_sel_df$year)[1]
+    ggplot(fish_sel_df, aes(x = age, y = selectivity, color = fleet)) +
+      geom_line(linewidth = 0.9) +
+      scale_y_continuous(limits = c(0, 1.05)) +
+      labs(
+        title = paste0("Fishery Selectivity-at-Age by Fleet (Year ", yr, ")"),
+        x = "Age",
+        y = "Selectivity",
+        color = "Fleet"
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+## Time-Varying Selectivity
+
+These heatmaps show how selectivity-at-age evolves through time by fleet. They provide a direct visual check of temporal selectivity dynamics for both fishery and survey components.
+
+```{r fish_selectivity_time_heatmap, fig.cap="Time-varying fishery selectivity-at-age heatmaps by fleet."}
+if (is.null(rep) || !("fish_sel" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks fish_sel.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  fish_sel_time <- make_selectivity_time_long(rep$fish_sel, years, d$ages, "Fish_")
+  if (is.null(fish_sel_time) || nrow(fish_sel_time) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "Could not derive fish time-varying selectivity.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    ggplot(fish_sel_time, aes(x = year, y = age, fill = selectivity)) +
+      geom_tile() +
+      facet_wrap(~ fleet) +
+      scale_fill_viridis_c(limits = c(0, 1), option = "C") +
+      labs(
+        title = "Fishery Time-Varying Selectivity-at-Age",
+        x = "Year",
+        y = "Age",
+        fill = "Selectivity"
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+```{r survey_selectivity_by_fleet, fig.cap="Survey selectivity-at-age by retained survey series for a representative output year."}
+if (is.null(rep) || !("srv_sel" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks srv_sel.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  srv_sel_df <- make_selectivity_long(rep$srv_sel, years, d$ages, "Srv_")
+  srv_sel_df <- filter_and_label_survey_df(srv_sel_df, fleet_col = "fleet")
+  if (is.null(srv_sel_df) || nrow(srv_sel_df) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "Could not derive survey selectivity-at-age table.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    yr <- unique(srv_sel_df$year)[1]
+    ggplot(srv_sel_df, aes(x = age, y = selectivity, color = fleet)) +
+      geom_line(linewidth = 0.9) +
+      scale_y_continuous(limits = c(0, 1.05)) +
+      labs(
+        title = paste0("Survey Selectivity-at-Age by Fleet (Year ", yr, ")"),
+        x = "Age",
+        y = "Selectivity",
+        color = "Fleet"
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+```{r survey_selectivity_time_heatmap, fig.cap="Time-varying survey selectivity-at-age heatmaps for retained survey series."}
+if (is.null(rep) || !("srv_sel" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks srv_sel.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  srv_sel_time <- make_selectivity_time_long(rep$srv_sel, years, d$ages, "Srv_")
+  srv_sel_time <- filter_and_label_survey_df(srv_sel_time, fleet_col = "fleet")
+  if (is.null(srv_sel_time) || nrow(srv_sel_time) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "Could not derive survey time-varying selectivity.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    ggplot(srv_sel_time, aes(x = year, y = age, fill = selectivity)) +
+      geom_tile() +
+      facet_wrap(~ fleet) +
+      scale_fill_viridis_c(limits = c(0, 1), option = "C") +
+      labs(
+        title = "Survey Time-Varying Selectivity-at-Age",
+        x = "Year",
+        y = "Age",
+        fill = "Selectivity"
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+## Catch Fit by Fleet
+
+This figure compares observed and fitted catch by fishery fleet and year. It is intended to diagnose where catch likelihood fit is tight or where residual discrepancies remain.
+
+```{r catch_fit_by_fleet, fig.cap="Catch fit diagnostics: observed versus fitted catch by fishery fleet and year."}
+if (is.null(rep) || !("PredCatch" %in% names(rep))) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "report.rds is missing or lacks PredCatch.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  obs_catch <- apply(d$ObsCatch, c(2, 3), sum, na.rm = TRUE)
+  pred_catch <- apply(rep$PredCatch, c(2, 3), sum, na.rm = TRUE)
+  use_catch <- apply(d$UseCatch, c(2, 3), sum, na.rm = TRUE)
+
+  if (is.null(dim(obs_catch))) {
+    obs_catch <- matrix(obs_catch, ncol = 1)
+    pred_catch <- matrix(pred_catch, ncol = 1)
+    use_catch <- matrix(use_catch, ncol = 1)
+  }
+
+  n_fleets <- ncol(obs_catch)
+  catch_fit_df <- data.frame(
+    year = rep(years, times = n_fleets),
+    fleet = factor(paste0("Fish_", rep(seq_len(n_fleets), each = length(years))),
+                   levels = paste0("Fish_", seq_len(n_fleets))),
+    observed = as.vector(obs_catch),
+    fitted = as.vector(pred_catch),
+    used = as.integer(as.vector(use_catch > 0)),
+    stringsAsFactors = FALSE
+  )
+  catch_fit_df <- catch_fit_df[catch_fit_df$used > 0 | catch_fit_df$observed > 0 | catch_fit_df$fitted > 0, , drop = FALSE]
+
+  if (nrow(catch_fit_df) == 0) {
+    ggplot() +
+      annotate("text", x = 0, y = 0, label = "No catch observations/fits available for plotting.") +
+      xlim(-1, 1) +
+      ylim(-1, 1) +
+      theme_void()
+  } else {
+    ggplot(catch_fit_df, aes(x = year)) +
+      geom_line(aes(y = fitted, color = "Fitted"), linewidth = 0.7) +
+      geom_point(aes(y = observed, color = "Observed"), size = 1.3, alpha = 0.85) +
+      facet_wrap(~ fleet, scales = "free_y") +
+      scale_color_manual(values = c("Observed" = "#d95f02", "Fitted" = "#1b9e77")) +
+      labs(
+        title = "Catch Fit by Fleet: Observed vs Fitted",
+        x = "Year",
+        y = "Catch",
+        color = NULL
+      ) +
+      theme_minimal()
+  }
+}
+```
+
+# Data and model specifications
+
+This section summarizes data availability and core input structures used by the estimation. Tables and coverage plots provide context for interpreting model fits and selectivity behavior.
+
+## Coverage 
+
+These tables summarize temporal coverage of catch, indices, and composition data by fleet, along with basic array dimension and non-zero checks for the main model-input objects.
+
+```{r data_coverage_fish_fleet_table, tbl.cap="Fish fleet data coverage by data stream (catch, indices, age compositions, length compositions)."}
+fish_cov <- lapply(seq_len(d$n_fish_fleets), function(f) {
+  c_use <- coverage_info(d$UseCatch[, , f, drop = FALSE][, , 1], years)
+  i_use <- coverage_info(d$UseFishIdx[, , f, drop = FALSE][, , 1], years)
+  a_use <- coverage_info(d$UseFishAgeComps[, , f, drop = FALSE][, , 1], years)
+  l_use <- coverage_info(d$UseFishLenComps[, , f, drop = FALSE][, , 1], years)
+  data.frame(
+    fleet = paste0("Fish_", f),
+    catch_years = c_use$years,
+    catch_first = c_use$first,
+    catch_last = c_use$last,
+    index_years = i_use$years,
+    agecomp_years = a_use$years,
+    lencomp_years = l_use$years,
+    stringsAsFactors = FALSE
+  )
+})
+fish_cov <- do.call(rbind, fish_cov)
+
+gt(fish_cov) |>
+  tab_header(title = "Fish Fleet Data Coverage")
+```
+
+```{r data_coverage_survey_fleet_table, tbl.cap="Survey data coverage by retained survey series and data stream."}
+srv_cov <- lapply(seq_len(d$n_srv_fleets), function(f) {
+  i_use <- coverage_info(d$UseSrvIdx[, , f, drop = FALSE][, , 1], years)
+  a_use <- coverage_info(d$UseSrvAgeComps[, , f, drop = FALSE][, , 1], years)
+  l_use <- coverage_info(d$UseSrvLenComps[, , f, drop = FALSE][, , 1], years)
+  data.frame(
+    fleet = paste0("Srv_", f),
+    index_years = i_use$years,
+    index_first = i_use$first,
+    index_last = i_use$last,
+    agecomp_years = a_use$years,
+    lencomp_years = l_use$years,
+    stringsAsFactors = FALSE
+  )
+})
+srv_cov <- do.call(rbind, srv_cov)
+srv_cov <- filter_and_label_survey_df(srv_cov, fleet_col = "fleet")
+
+gt(srv_cov) |>
+  tab_header(title = "Survey Fleet Data Coverage")
+```
+
+```{r data_coverage_array_shape_table, tbl.cap="Input array dimension and non-zero checks for core fishery and survey objects."}
+array_summary <- data.frame(
+  object = c("ObsCatch", "UseCatch", "ObsFishIdx", "UseFishIdx", "ObsFishAgeComps", "UseFishAgeComps",
+             "ObsFishLenComps", "UseFishLenComps", "ObsSrvIdx", "UseSrvIdx", "ObsSrvAgeComps",
+             "UseSrvAgeComps", "ObsSrvLenComps", "UseSrvLenComps"),
+  dims = c(
+    paste(dim(d$ObsCatch), collapse = "x"),
+    paste(dim(d$UseCatch), collapse = "x"),
+    paste(dim(d$ObsFishIdx), collapse = "x"),
+    paste(dim(d$UseFishIdx), collapse = "x"),
+    paste(dim(d$ObsFishAgeComps), collapse = "x"),
+    paste(dim(d$UseFishAgeComps), collapse = "x"),
+    paste(dim(d$ObsFishLenComps), collapse = "x"),
+    paste(dim(d$UseFishLenComps), collapse = "x"),
+    paste(dim(d$ObsSrvIdx), collapse = "x"),
+    paste(dim(d$UseSrvIdx), collapse = "x"),
+    paste(dim(d$ObsSrvAgeComps), collapse = "x"),
+    paste(dim(d$UseSrvAgeComps), collapse = "x"),
+    paste(dim(d$ObsSrvLenComps), collapse = "x"),
+    paste(dim(d$UseSrvLenComps), collapse = "x")
+  ),
+  non_zero = c(
+    sum(d$ObsCatch != 0, na.rm = TRUE),
+    sum(d$UseCatch != 0, na.rm = TRUE),
+    sum(d$ObsFishIdx != 0, na.rm = TRUE),
+    sum(d$UseFishIdx != 0, na.rm = TRUE),
+    sum(d$ObsFishAgeComps != 0, na.rm = TRUE),
+    sum(d$UseFishAgeComps != 0, na.rm = TRUE),
+    sum(d$ObsFishLenComps != 0, na.rm = TRUE),
+    sum(d$UseFishLenComps != 0, na.rm = TRUE),
+    sum(d$ObsSrvIdx != 0, na.rm = TRUE),
+    sum(d$UseSrvIdx != 0, na.rm = TRUE),
+    sum(d$ObsSrvAgeComps != 0, na.rm = TRUE),
+    sum(d$UseSrvAgeComps != 0, na.rm = TRUE),
+    sum(d$ObsSrvLenComps != 0, na.rm = TRUE),
+    sum(d$UseSrvLenComps != 0, na.rm = TRUE)
+  ),
+  stringsAsFactors = FALSE
+)
+
+gt(array_summary) |>
+  tab_header(title = "Array Shape and Non-Zero Checks")
+```
+
+## Body weight-at-age 
+
+These tables summarize body weight-at-age inputs by region. The first shows averages over all years, and the second reports values in the terminal year.
+
+```{r body_weight_mean_by_age_region, tbl.cap="Mean body weight-at-age by region, averaged across all years."}
+waa_mean_tbl <- data.frame(age = d$ages, stringsAsFactors = FALSE)
+for (r in seq_len(d$n_regions)) {
+  waa_mean_tbl[[paste0("Region_", r)]] <- sapply(seq_along(d$ages), function(a) {
+    mean(d$WAA[r, , a, , drop = TRUE], na.rm = TRUE)
+  })
+}
+
+gt(waa_mean_tbl) |>
+  fmt_number(columns = -age, decimals = 4) |>
+  tab_header(title = "Mean Body Weight-at-Age by Region (Averaged Across Years)")
+```
+
+```{r body_weight_last_year_by_age_region, tbl.cap="Body weight-at-age by region in the terminal model year."}
+last_year <- years[length(years)]
+waa_last_tbl <- data.frame(age = d$ages, stringsAsFactors = FALSE)
+for (r in seq_len(d$n_regions)) {
+  waa_last_tbl[[paste0("Region_", r)]] <- sapply(seq_along(d$ages), function(a) {
+    mean(d$WAA[r, length(years), a, , drop = TRUE], na.rm = TRUE)
+  })
+}
+
+gt(waa_last_tbl) |>
+  fmt_number(columns = -age, decimals = 4) |>
+  tab_header(title = paste0("Body Weight-at-Age by Region (Year ", last_year, ")"))
+```
+
+## Indices 
+
+These tables list index values, associated uncertainty, and usage flags by year and fleet for fishery and survey indices. They are useful for confirming the effective index data entering the likelihood.
+
+```{r index_values_fish_table, tbl.cap="Fishery index values, standard errors, and usage flags by year and fleet."}
+fish_idx_tbl <- index_table_df(d$ObsFishIdx, d$ObsFishIdx_SE, d$UseFishIdx, years, "Fish_")
+if (nrow(fish_idx_tbl) == 0) {
+  gt(data.frame(note = "No fish index values are marked for use or non-zero.", stringsAsFactors = FALSE)) |>
+    tab_header(title = "Fish Index Values")
+} else {
+  gt(fish_idx_tbl) |>
+    fmt_number(columns = c("index_value", "index_se"), decimals = 3) |>
+    fmt_percent(columns = "index_cv", decimals = 2) |>
+    tab_header(title = "Fish Index Values by Year and Fleet") |>
+    tab_source_note(source_note = "CV is computed as index_se / index_value.")
+}
+```
+
+```{r index_values_survey_table, tbl.cap="Survey index values, standard errors, and usage flags by year for retained survey series."}
+srv_idx_tbl <- index_table_df(d$ObsSrvIdx, d$ObsSrvIdx_SE, d$UseSrvIdx, years, "Srv_")
+srv_idx_tbl <- filter_and_label_survey_df(srv_idx_tbl, fleet_col = "fleet")
+if (nrow(srv_idx_tbl) == 0) {
+  gt(data.frame(note = "No survey index values are marked for use or non-zero.", stringsAsFactors = FALSE)) |>
+    tab_header(title = "Survey Index Values")
+} else {
+  gt(srv_idx_tbl) |>
+    fmt_number(columns = c("index_value", "index_se"), decimals = 3) |>
+    fmt_percent(columns = "index_cv", decimals = 2) |>
+    tab_header(title = "Survey Index Values by Year and Fleet") |>
+    tab_source_note(source_note = "CV is computed as index_se / index_value.")
+}
+```
+
+## Metadata
+
+These tables report the run configuration and core model dimensions (years, ages, lengths, regions, fleets, and sexes) used to generate this report.
+
+```{r model_specs_config_table, tbl.cap="Configuration settings used for the selected model run."}
+cfg_tbl <- data.frame(
+  setting = names(cfg),
+  value = vapply(cfg, value_to_text, character(1)),
+  stringsAsFactors = FALSE
+)
+
+gt(cfg_tbl) |>
+  tab_header(title = "Configuration Used for This Run")
+```
+
+```{r model_specs_core_dimensions, tbl.cap="Core model input dimensions: years, ages, lengths, regions, fleets, and sexes."}
+dims_tbl <- data.frame(
+  item = c("Years", "Age bins", "Length bins", "Regions", "Fish fleets", "Survey fleets", "Sexes"),
+  value = c(length(d$years), length(d$ages), length(d$lens), d$n_regions, d$n_fish_fleets, d$n_srv_fleets, d$n_sexes),
+  stringsAsFactors = FALSE
+)
+
+gt(dims_tbl) |>
+  tab_header(title = "Core Input Dimensions")
+```
+## Input Plots
+
+These diagnostic plots visualize raw input coverage and observed values: catch time series, fish fleet data-coverage heatmaps, and survey fleet data-coverage heatmaps.
+
+```{r input_plots_observed_catch, fig.cap="Observed catch inputs by fishery fleet and year."}
+catch_mat <- apply(d$ObsCatch, c(2, 3), sum, na.rm = TRUE)
+if (is.null(dim(catch_mat))) {
+  catch_mat <- matrix(catch_mat, ncol = 1)
+}
+catch_df <- data.frame(
+  year = rep(years, times = ncol(catch_mat)),
+  fleet = factor(paste0("Fish_", rep(seq_len(ncol(catch_mat)), each = length(years))),
+                 levels = paste0("Fish_", seq_len(ncol(catch_mat)))),
+  obs_catch = as.vector(catch_mat)
+)
+
+ggplot(catch_df, aes(x = year, y = obs_catch, color = fleet)) +
+  geom_line(linewidth = 0.6) +
+  labs(
+    title = "Observed Catch by Year and Fleet",
+    x = "Year",
+    y = "Observed catch"
+  ) +
+  theme_minimal()
+```
+
+```{r input_plots_fish_coverage, fig.cap="Fish fleet input coverage heatmaps by year and data type."}
+fish_catch_use <- apply(d$UseCatch, c(2, 3), sum, na.rm = TRUE)
+fish_idx_use <- apply(d$UseFishIdx, c(2, 3), sum, na.rm = TRUE)
+fish_age_use <- apply(d$UseFishAgeComps, c(2, 3), sum, na.rm = TRUE)
+fish_len_use <- apply(d$UseFishLenComps, c(2, 3), sum, na.rm = TRUE)
+
+fish_use_df <- rbind(
+  mat_to_long(fish_catch_use, years, "Fish_", "Catch"),
+  mat_to_long(fish_idx_use, years, "Fish_", "Index"),
+  mat_to_long(fish_age_use, years, "Fish_", "Age comps"),
+  mat_to_long(fish_len_use, years, "Fish_", "Len comps")
+)
+
+ggplot(fish_use_df, aes(x = year, y = fleet, fill = factor(used))) +
+  geom_tile() +
+  facet_wrap(~ data_type, ncol = 1) +
+  scale_fill_manual(values = c("0" = "grey92", "1" = "#2c7fb8"), labels = c("No", "Yes")) +
+  labs(
+    title = "Fish Fleet Input Coverage by Year",
+    x = "Year",
+    y = "Fleet",
+    fill = "Used"
+  ) +
+  theme_minimal()
+```
+
+```{r input_plots_survey_coverage, fig.cap="Survey input coverage heatmaps by year and data type for retained survey series."}
+srv_idx_use <- apply(d$UseSrvIdx, c(2, 3), sum, na.rm = TRUE)
+srv_age_use <- apply(d$UseSrvAgeComps, c(2, 3), sum, na.rm = TRUE)
+srv_len_use <- apply(d$UseSrvLenComps, c(2, 3), sum, na.rm = TRUE)
+
+srv_use_df <- rbind(
+  mat_to_long(srv_idx_use, years, "Srv_", "Index"),
+  mat_to_long(srv_age_use, years, "Srv_", "Age comps"),
+  mat_to_long(srv_len_use, years, "Srv_", "Len comps")
+)
+srv_use_df <- filter_and_label_survey_df(srv_use_df, fleet_col = "fleet")
+
+ggplot(srv_use_df, aes(x = year, y = fleet, fill = factor(used))) +
+  geom_tile() +
+  facet_wrap(~ data_type, ncol = 1) +
+  scale_fill_manual(values = c("0" = "grey92", "1" = "#238b45"), labels = c("No", "Yes")) +
+  labs(
+    title = "Survey Fleet Input Coverage by Year",
+    x = "Year",
+    y = "Fleet",
+    fill = "Used"
+  ) +
+  theme_minimal()
+```
+
+
+## Multi-Start Optimization Diagnostics
+
+These outputs summarize optimizer behavior across multistart runs. The table lists run-level status and diagnostics, while the scatter plot highlights objective-gradient tradeoffs among successful fits.
+
+```{r multistart_summary_table, tbl.cap="Multistart run summary with convergence status and diagnostic metrics."}
+ms_df <- read_multistart_summary(multistart_all_csv)
+
+if (is.null(ms_df)) {
+  gt(data.frame(note = paste0("No multistart summary found at: ", multistart_all_csv), stringsAsFactors = FALSE)) |>
+    tab_header(title = "Multi-Start Run Summary")
+} else {
+  display_cols <- c(
+    "label", "run_type", "status", "fit_ok", "fallback_used",
+    "final_obj", "max_abs_grad", "top_grad_block", "top_grad_block_max", "outdir"
+  )
+  display_cols <- display_cols[display_cols %in% names(ms_df)]
+  ms_tbl <- ms_df[order(ms_df$status, ms_df$final_obj, ms_df$max_abs_grad, na.last = TRUE), display_cols, drop = FALSE]
+
+  gt(ms_tbl) |>
+    fmt_number(columns = intersect(c("final_obj", "max_abs_grad", "top_grad_block_max"), names(ms_tbl)), decimals = 3) |>
+    tab_header(title = "Multi-Start Run Summary")
+}
+```
+
+```{r multistart_fit_quality_plot, fig.cap="Multistart fit quality among successful runs: final objective versus maximum absolute gradient."}
+if (is.null(ms_df) || sum(ms_df$fit_ok, na.rm = TRUE) == 0) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = "No successful multistart runs available for plotting.") +
+    xlim(-1, 1) +
+    ylim(-1, 1) +
+    theme_void()
+} else {
+  ms_ok <- ms_df[ms_df$fit_ok, , drop = FALSE]
+  ggplot(ms_ok, aes(x = final_obj, y = max_abs_grad, color = run_type, shape = fallback_used, label = label)) +
+    geom_point(size = 3, alpha = 0.9) +
+    geom_text(nudge_y = 0.04 * max(ms_ok$max_abs_grad, na.rm = TRUE), size = 3, show.legend = FALSE) +
+    scale_y_log10() +
+    labs(
+      title = "Multistart Fit Quality (Successful Runs)",
+      subtitle = "Lower final objective and lower max |gradient| are preferred",
+      x = "Final objective",
+      y = "Max |gradient| (log scale)",
+      color = "Run type",
+      shape = "Fallback used"
+    ) +
+    theme_minimal()
+}
+```
